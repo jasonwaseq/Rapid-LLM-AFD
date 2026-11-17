@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from simulate_train_graph import Graph
 import llm_util
 from train_timing import LLMExecutionDispatcher
+from afd_model import AFDConfig, AFDStep, af_transfer_time
 
 @dataclass
 class InferenceConfig:
@@ -64,6 +65,7 @@ class DecodeSample:
     execution_energy: float
     graph_root: Any
     kv_cache_tokens: int
+    afd_step: Any = None  # Project 1: afd_model.AFDStep when AFD is enabled
 
 
 class DecodeGraph(Graph):
@@ -112,6 +114,8 @@ class DecodeGraph(Graph):
         self.qk_rope_head_dim = getattr(attention_cfg, "qk_rope_head_dim", None)
         self.v_head_dim = getattr(attention_cfg, "v_head_dim", None)
         self.run_type = str(getattr(model_cfg, "run_type", "inference")).lower()
+        # Project 1 (AFD): off unless the model YAML has project_param.afd.
+        self.afd_config = AFDConfig.from_project_param(getattr(model_config, "project_param", None))
 
     def build_decode_graph(self) -> Tuple[float, List[DecodeSample]]:
         """
@@ -153,6 +157,16 @@ class DecodeGraph(Graph):
                 query_tokens=query_tokens,
             )
 
+            afd_step = None
+            if self.afd_config.enabled:
+                afd_step = self._execute_afd_step(
+                    step_id=step_id,
+                    total_seq_len=total_seq_len,
+                    gemm_shapes=gemm_shapes,
+                    query_tokens=query_tokens,
+                    full_step_time=sample_time,
+                )
+
             decode_samples.append(
                 DecodeSample(
                     step_id=step_id,
@@ -161,6 +175,7 @@ class DecodeGraph(Graph):
                     execution_energy=sample_energy,
                     graph_root=None,
                     kv_cache_tokens=total_seq_len,
+                    afd_step=afd_step,
                 )
             )
 
@@ -193,8 +208,14 @@ class DecodeGraph(Graph):
         total_seq_len: int,
         gemm_shapes: Dict[str, Tuple[int, ...]],
         query_tokens: int = 1,
+        afd_side: Optional[str] = None,
+        batch_size: Optional[int] = None,
     ) -> float:
-        """Execute decode step using appropriate RAPID-LLM execution mode."""
+        """Execute decode step using appropriate RAPID-LLM execution mode.
+
+        ``afd_side`` (Project 1) prices only the attention or only the FFN side
+        of every layer; ``None`` is the unmodified step.
+        """
 
         if not self.hw_config or not self.model_config:
             raise RuntimeError("Hardware config and model config are required for decode step execution.")
@@ -207,6 +228,11 @@ class DecodeGraph(Graph):
             mode="LLM",
             output_dir="./output/LLM/",
         )
+        if afd_side is not None:
+            temp_time_calc._afd_side = afd_side
+            temp_time_calc._afd_head_side = self.afd_config.lm_head_on
+        step_batch = self.config.batch_size if batch_size is None else int(batch_size)
+        step_label = "" if afd_side is None else f" [afd:{afd_side}]"
 
         base_dir = temp_time_calc.output_dir.rstrip(os.sep)
         sample_dir = None
@@ -226,11 +252,13 @@ class DecodeGraph(Graph):
             temp_time_calc.output_dir = sample_dir
 
         execution_graphs, energy = temp_time_calc.prepare_decode_graphs(
-            batch_size=self.config.batch_size,
+            batch_size=step_batch,
             total_seq_len=total_seq_len,
             gemm_shapes=gemm_shapes,
             query_tokens=query_tokens,
         )
+        self._last_afd_breakdowns = dict(getattr(temp_time_calc, "_afd_breakdowns", {}) or {})
+        self._last_time_calc = temp_time_calc
         (
             pipeline_graph,
             pipeline_root,
@@ -262,15 +290,87 @@ class DecodeGraph(Graph):
         if sample_dir:
             temp_time_calc.output_dir = prev_output_dir
             print(
-                f"[decode] sample step {step_id}: seq_len={total_seq_len}, "
+                f"[decode] sample step {step_id}{step_label}: seq_len={total_seq_len}, "
                 f"time={result.total_time:.4f}s, artifacts={sample_dir}"
             )
         else:
             print(
-                f"[decode] sample step {step_id}: seq_len={total_seq_len}, "
+                f"[decode] sample step {step_id}{step_label}: seq_len={total_seq_len}, "
                 f"time={result.total_time:.4f}s"
             )
         return result.total_time, energy
+
+    def _execute_afd_step(
+        self,
+        *,
+        step_id: int,
+        total_seq_len: int,
+        gemm_shapes: Dict[str, Tuple[int, ...]],
+        query_tokens: int,
+        full_step_time: float,
+    ) -> AFDStep:
+        """Project 1: price one decode step split across an A GPU and an F GPU.
+
+        The attention-only and FFN-only steps are executed through the same
+        RAPID-LLM graph path as the normal step; the A<->F transfers are added
+        here (alpha + B*H*s / bandwidth, each way, every layer).
+        """
+        cfg = self.afd_config
+        attn_time, _ = self._execute_decode_step(
+            step_id=step_id,
+            total_seq_len=total_seq_len,
+            gemm_shapes=gemm_shapes,
+            query_tokens=query_tokens,
+            afd_side="attention",
+        )
+        attn_breakdowns = self._last_afd_breakdowns
+        tc = self._last_time_calc
+        ffn_time, _ = self._execute_decode_step(
+            step_id=step_id,
+            total_seq_len=total_seq_len,
+            gemm_shapes=gemm_shapes,
+            query_tokens=query_tokens,
+            afd_side="ffn",
+        )
+        num_layers = int(self.config.num_layers)
+        # Per-layer averages (dense and MoE layers may differ).
+        moe_mask = list(getattr(tc, "moe_layer_mask", []) or [])
+        n_moe = sum(1 for flag in moe_mask if flag) if self.use_moe else 0
+        n_dense = num_layers - n_moe
+        dense_bd = attn_breakdowns.get("dense", {})
+        moe_bd = attn_breakdowns.get("moe", dense_bd)
+
+        def _avg(key: str) -> float:
+            return (n_dense * dense_bd.get(key, 0.0) + n_moe * moe_bd.get(key, 0.0)) / float(num_layers)
+
+        act_bytes = cfg.activation_bytes
+        if act_bytes is None:
+            act_bytes = float(tc.precision.activations)
+        tokens = int(self.config.batch_size) * int(query_tokens)
+        t_comm = af_transfer_time(cfg, tokens, int(self.config.hidden_dim), act_bytes)
+        head = dense_bd.get("head", 0.0)
+        step = AFDStep(
+            step_id=step_id,
+            context_len=total_seq_len,
+            num_layers=num_layers,
+            t_attn_layer=_avg("attention_layer"),
+            t_ffn_layer=_avg("ffn_layer"),
+            t_comm=t_comm,
+            head_attn=head if cfg.lm_head_on == "attention" else 0.0,
+            head_ffn=head if cfg.lm_head_on == "ffn" else 0.0,
+            t_full_step=full_step_time,
+            t_attn_step=attn_time,
+            t_ffn_step=ffn_time,
+            comm_directions=2 if cfg.full_duplex else 1,
+        )
+        print(
+            f"[afd] step {step_id}: t_A/layer={step.t_attn_layer*1e6:.1f}us "
+            f"t_F/layer={step.t_ffn_layer*1e6:.1f}us t_c={t_comm*1e6:.2f}us | "
+            f"A={attn_time*1e3:.3f}ms F={ffn_time*1e3:.3f}ms link={step.busy_link*1e3:.3f}ms | "
+            f"no-overlap={step.no_overlap*1e3:.3f}ms overlap={step.perfect_overlap*1e3:.3f}ms "
+            f"(unified {full_step_time*1e3:.3f}ms, bottleneck={step.bottleneck})"
+        )
+        return step
 
     def _integrate_decode_samples(self, samples: List[DecodeSample]) -> float:
         """

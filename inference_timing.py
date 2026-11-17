@@ -31,6 +31,7 @@ from simulate_inference_graph import DecodeSample, InferenceConfig, InferenceEng
 import llm_util
 import json
 from timing_model import CollectiveType, CommSpec, DirectionTiming, OperationTiming, OperationGroup
+from afd_model import AFDConfig, kv_handoff_time, summarize_decode
 
 def convert_prefix(value: float) -> float:
     """Assign SI unit prefixes to numerical values."""
@@ -554,6 +555,41 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             "embedding_f": 0.0,
             "embedding_b": 0.0,
         }
+
+        # Project 1 (AFD): split the layer into its attention side and its FFN side.
+        # A: LN1 + QKV + attention + O-proj (+ residual 1).  F: LN2 + router +
+        # experts/FFN + activation (+ residual 2) + MoE dispatch/combine.
+        # A + F reproduces transformer_forward (same terms, regrouped).
+        attn_side_layer = (
+            qkv_proj_forward
+            + attention_forward
+            + out_proj_forward
+            + layernorm1_forward
+            + layernorm1_reduction
+        )
+        ffn_side_layer = mlp_forward + layernorm2_forward + layernorm2_reduction
+        afd_breakdown = {
+            "attention_layer": attn_side_layer,
+            "ffn_layer": ffn_side_layer,
+            "full_layer": transformer_forward,
+            "head": node_breakdown["linear_softmax_f"] + node_breakdown["embedding_f"],
+        }
+        if not hasattr(self, "_afd_breakdowns"):
+            self._afd_breakdowns = {}
+        self._afd_breakdowns["moe" if use_moe_layer else "dense"] = afd_breakdown
+
+        afd_side = getattr(self, "_afd_side", None)
+        if afd_side is not None:
+            head_side = getattr(self, "_afd_head_side", "attention")
+            if afd_side == "attention":
+                node_breakdown["transformer_time_f"] = attn_side_layer
+            elif afd_side == "ffn":
+                node_breakdown["transformer_time_f"] = ffn_side_layer
+            else:
+                raise ValueError(f"Unknown AFD side {afd_side!r}")
+            if head_side != afd_side:
+                node_breakdown["linear_softmax_f"] = 0.0
+                node_breakdown["embedding_f"] = 0.0
 
         return transformer_timings, node_breakdown
 
@@ -1126,7 +1162,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
         )
 
 
-        return {
+        results = {
             "prefill_time": prefill_time,
             "decode_time": decode_time,
             "total_inference_time": total_time,
@@ -1136,6 +1172,240 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             "kv_cache_decode_fetch_bytes": decode_fetch_bytes,
             "decode_tokens_per_s": decode_rates,
         }
+
+        afd_cfg = AFDConfig.from_project_param(getattr(self, "project_param", None))
+        if afd_cfg.enabled and decode_samples and all(s.afd_step is not None for s in decode_samples):
+            results["afd"] = self._afd_report(
+                afd_cfg,
+                decode_samples=decode_samples,
+                prefill_time=prefill_time,
+                decode_time=decode_time,
+                prefill_store_bytes=prefill_store_bytes,
+            )
+        return results
+
+    # ------------------------------------------------------------------
+    # Project 1: attention/FFN disaggregation (AFD)
+    # ------------------------------------------------------------------
+    def afd_decode_peak_gb(self, batch_size: int, side: Optional[str]) -> float:
+        """Peak memory (GiB) of one decode GPU at the final context length.
+
+        ``side`` = "attention" / "ffn" keeps only that role's weights, KV and
+        activations; ``None`` is the unified GPU (all weights + KV). Mirrors the
+        decode-memory block of ``calc_time``.
+        """
+        prev_side = getattr(self, "_afd_side", None)
+        prev_graph = self.pipeline_graph
+        self._afd_side = side
+        try:
+            decode_gemm_shapes = llm_util.process_decode_gemm_shapes(
+                self,
+                batch_size=batch_size,
+                current_seq_len=self.seq_len,
+                d_model=self.hidden_dim,
+                num_heads=self.num_heads,
+                kv_heads=self.kv_heads,
+                intermediate_size=self.moe_intermediate_size if self.use_moe else self.intermediate_size,
+                vocab_size=self.vocab_size,
+                model_type=self.model_type,
+                query_tokens=1,
+            )
+            graphs, _ = self.prepare_decode_graphs(
+                batch_size=batch_size,
+                total_seq_len=self.seq_len,
+                gemm_shapes=decode_gemm_shapes,
+                query_tokens=1,
+            )
+            (
+                pipeline_graph,
+                pipeline_root,
+                _,
+                _,
+                transformer_graph,
+                transformer_forward_root,
+                transformer_backward_root,
+                moe_graph,
+                moe_forward_root,
+                moe_backward_root,
+                interconnect_params,
+            ) = graphs
+            dispatcher = LLMExecutionDispatcher(
+                time_calc=self,
+                pipeline_graph=pipeline_graph,
+                pipeline_root=pipeline_root,
+                interconnect_params=interconnect_params,
+                transformer_graph=transformer_graph,
+                transformer_forward_root=transformer_forward_root,
+                transformer_backward_root=transformer_backward_root,
+                moe_transformer_graph=moe_graph,
+                moe_transformer_forward_root=moe_forward_root,
+                moe_transformer_backward_root=moe_backward_root,
+            )
+            memory_root = dispatcher.build_flattened_root_for_memory()
+            memory_data = MemoryEstimator(self).build_memory_data(
+                mode="inference",
+                batch_size=batch_size,
+                seq_len=1,
+                gemm_shapes=decode_gemm_shapes,
+                kv_cache_tokens=self.seq_len,
+            )
+            self.pipeline_graph = pipeline_graph
+            _, peak_gb = MemoryEstimator(self).simulate_peak(
+                memory_root,
+                memory_data,
+                mode="inference",
+                filename=f"memory_graph_decode_afd_{side or 'unified'}",
+            )
+        finally:
+            self._afd_side = prev_side
+            self.pipeline_graph = prev_graph
+        return float(peak_gb)
+
+    def afd_max_batch(self, side: Optional[str], *, limit: int = 1 << 16) -> Dict[str, float]:
+        """Largest batch whose decode peak fits in one GPU's HBM, for one role.
+
+        Peak memory is affine in the batch (weights + B x (KV + activations)),
+        so two probes give a first guess; a bracketed search then confirms it
+        against the real memory replay.
+        """
+        capacity_gib = float(self.DRAM.size) / float(1024 ** 3)
+        cache: Dict[int, float] = {}
+
+        def peak(b: int) -> float:
+            if b not in cache:
+                cache[b] = self.afd_decode_peak_gb(b, side)
+            return cache[b]
+
+        def fits(b: int) -> bool:
+            return peak(b) <= capacity_gib
+
+        if not fits(1):
+            return {"max_batch": 0, "capacity_gib": capacity_gib, "static_gib": peak(1), "per_seq_gib": float("nan"), "capped": False}
+        p1, p2 = peak(1), peak(2)
+        slope = max(p2 - p1, 1e-12)
+        guess = int(max(1, min(limit, 1 + (capacity_gib - p1) / slope)))
+        lo, hi = 1, None
+        if fits(guess):
+            lo = guess
+            probe = guess
+            while hi is None:
+                probe = min(limit, max(probe + 1, int(probe * 1.05) + 1))
+                if fits(probe):
+                    lo = probe
+                    if probe >= limit:
+                        break
+                else:
+                    hi = probe
+        else:
+            hi = guess
+        if hi is not None:
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                if fits(mid):
+                    lo = mid
+                else:
+                    hi = mid
+        return {
+            "max_batch": lo,
+            "capacity_gib": capacity_gib,
+            "static_gib": p1 - slope,
+            "per_seq_gib": slope,
+            "peak_at_max_gib": peak(lo),
+            "capped": hi is None,
+        }
+
+    def _afd_report(
+        self,
+        cfg: AFDConfig,
+        *,
+        decode_samples: List[DecodeSample],
+        prefill_time: float,
+        decode_time: float,
+        prefill_store_bytes: float,
+    ) -> Dict[str, object]:
+        batch = self._effective_transformer_batch()
+        decode_len = self.model.decode_len
+        steps = [s.afd_step for s in decode_samples]
+        summary = summarize_decode(steps, decode_len)
+        kv_handoff = kv_handoff_time(cfg, prefill_store_bytes, self.num_layers)
+        first = steps[0]
+
+        report: Dict[str, object] = {
+            "config": {
+                "batch": batch,
+                "prompt": self.seq_len - decode_len,
+                "decode_len": decode_len,
+                "link_bandwidth": cfg.link_bandwidth,
+                "link_latency": cfg.link_latency,
+                "full_duplex": cfg.full_duplex,
+                "lm_head_on": cfg.lm_head_on,
+            },
+            "decode": summary,
+            "steps": [s.to_dict() for s in steps],
+            "prefill_time": prefill_time,
+            "kv_handoff_time": kv_handoff,
+            "kv_handoff_bytes": prefill_store_bytes,
+            "ttft_unified": prefill_time + decode_samples[0].execution_time,
+            "ttft_no_overlap": prefill_time + kv_handoff + first.no_overlap,
+            "ttft_perfect_overlap": prefill_time + kv_handoff + first.perfect_overlap,
+            "unified_decode_time": decode_time,
+        }
+        for key in ("no_overlap", "perfect_overlap", "unified"):
+            total = summary.get(f"total_{key}")
+            if total:
+                report[f"throughput_tok_s_{key}"] = batch * decode_len / total
+
+        # Neutral check: A and F on one GPU with a free link = unmodified step.
+        neutral_err = max(
+            abs((s.busy_attn + s.busy_ffn) - s.t_full_step) / s.t_full_step for s in steps
+        )
+        report["neutral_check_max_rel_err"] = neutral_err
+
+        memory = {
+            "attention_peak_gib": self.afd_decode_peak_gb(batch, "attention"),
+            "ffn_peak_gib": self.afd_decode_peak_gb(batch, "ffn"),
+            "unified_decode_peak_gib": self.afd_decode_peak_gb(batch, None),
+        }
+        if cfg.max_batch_search:
+            memory["attention_max_batch"] = self.afd_max_batch("attention", limit=cfg.max_batch_limit)
+            memory["ffn_max_batch"] = self.afd_max_batch("ffn", limit=cfg.max_batch_limit)
+            memory["unified_max_batch"] = self.afd_max_batch(None, limit=cfg.max_batch_limit)
+        report["memory"] = memory
+
+        def _ms(x: float) -> str:
+            return f"{x * 1e3:.3f} ms"
+
+        lines = [
+            "[afd] ===== Attention/FFN disaggregation =====",
+            f"[afd] batch={batch} prompt={self.seq_len - decode_len} output={decode_len} "
+            f"link={cfg.link_bandwidth / 1e9:.1f} GB/s alpha={cfg.link_latency * 1e6:.1f} us",
+            f"[afd] per layer @step0: t_A={first.t_attn_layer * 1e6:.1f} us, t_F={first.t_ffn_layer * 1e6:.1f} us, "
+            f"t_c={first.t_comm * 1e6:.2f} us",
+            f"[afd] time/token  unified={_ms(summary.get('per_token_unified', 0.0))}  "
+            f"no-overlap={_ms(summary['per_token_no_overlap'])}  "
+            f"perfect-overlap={_ms(summary['per_token_perfect_overlap'])}",
+            f"[afd]   busy/token: A={_ms(summary['per_token_attn_busy'])} F={_ms(summary['per_token_ffn_busy'])} "
+            f"link={_ms(summary['per_token_link_busy'])} (serial comm {_ms(summary['per_token_comm_serial'])})",
+            f"[afd] TTFT unified={_ms(report['ttft_unified'])} no-overlap={_ms(report['ttft_no_overlap'])} "
+            f"overlap={_ms(report['ttft_perfect_overlap'])} (KV hand-off P->A {_ms(kv_handoff)})",
+            f"[afd] peak memory @B={batch}: A={memory['attention_peak_gib']:.2f} GiB, "
+            f"F={memory['ffn_peak_gib']:.2f} GiB, unified={memory['unified_decode_peak_gib']:.2f} GiB",
+        ]
+        if cfg.max_batch_search:
+            def _mb(d):
+                return f"{d['max_batch']}{'+' if d.get('capped') else ''}"
+            lines.append(
+                f"[afd] max batch: A={_mb(memory['attention_max_batch'])} "
+                f"F={_mb(memory['ffn_max_batch'])} unified={_mb(memory['unified_max_batch'])}"
+            )
+        lines.append(f"[afd] neutral check (A+F vs unified step) max rel err = {neutral_err:.2e}")
+        print("\n".join(lines))
+
+        out_path = os.path.join(self.output_dir, "afd_results.json")
+        with open(out_path, "w", encoding="utf-8") as handle:
+            json.dump(report, handle, indent=2, default=float)
+        print(f"[afd] results written to {out_path}")
+        return report
 
     @staticmethod
     def _decode_token_rates(

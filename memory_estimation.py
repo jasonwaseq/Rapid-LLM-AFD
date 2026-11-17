@@ -661,7 +661,7 @@ class MemoryEstimator:
         if use_moe:
             transformer_mem_layer_moe = transformer_act_layer_moe + weight_memory_layer_moe
 
-        return {
+        memory_data = {
             "activation_mem_per_layer": transformer_act_layer_dense,
             "activation_mem_per_layer_inference": transformer_act_layer_inf_dense,
             "weight_mem_per_layer": weight_memory_layer_dense,
@@ -694,6 +694,94 @@ class MemoryEstimator:
             "zero3_ephemeral_peak_bytes": zero3_ephemeral_peak_bytes,
             "param_gather_bytes": param_gather_bytes,
         }
+
+        afd_side = getattr(tc, "_afd_side", None)
+        if afd_side is not None and mode == "inference":
+            memory_data = self._apply_afd_side(
+                memory_data,
+                side=afd_side,
+                head_side=getattr(tc, "_afd_head_side", "attention"),
+                tp=tp,
+                bytes_per_param_weight=bytes_per_param_weight,
+                head_static_bytes=embedding_static_bytes + lm_head_static_bytes,
+            )
+        return memory_data
+
+    def _apply_afd_side(
+        self,
+        memory_data: Dict[str, Any],
+        *,
+        side: str,
+        head_side: str,
+        tp: int,
+        bytes_per_param_weight: float,
+        head_static_bytes: float,
+    ) -> Dict[str, Any]:
+        """Project 1 (AFD): keep only what one role's GPU holds.
+
+        A (attention): attention weights + KV cache (+ embedding/output head by
+        default). F (FFN): expert/FFN weights + router, no KV cache.
+        Activations of the other side's ops are dropped.
+        """
+        tc = self.time_calc
+        if getattr(tc, "attention_type", "mha") == "mla":
+            attn_params = llm_util.mla_attention_params_per_rank(
+                tc.hidden_dim,
+                tc.num_heads,
+                tc.q_lora_rank,
+                tc.kv_lora_rank,
+                tc.qk_nope_head_dim,
+                tc.qk_rope_head_dim,
+                tc.v_head_dim,
+                tp=tp,
+            )["total"]
+        else:
+            _head_dim, q_size, kv_size = llm_util.attention_dim_sizes(
+                tc.hidden_dim, tc.num_heads, tc.kv_heads, head_dim=getattr(tc, "head_dim", None)
+            )
+            attn_params = ((tc.hidden_dim * (q_size + 2 * kv_size)) + (q_size * tc.hidden_dim)) / float(max(1, tp))
+        attn_weight_bytes = float(attn_params) * float(bytes_per_param_weight)
+
+        out = dict(memory_data)
+        w_dense = float(memory_data["weight_mem_per_layer_dense"])
+        w_moe = float(memory_data["weight_mem_per_layer_moe"])
+        if side == "attention":
+            out["weight_mem_per_layer_dense"] = attn_weight_bytes
+            out["weight_mem_per_layer_moe"] = attn_weight_bytes
+            drop_kinds = {MemKind.MLP, MemKind.ROUTER, MemKind.MOE_DISPATCH, MemKind.MOE_COMBINE, MemKind.LAYERNORM2}
+        elif side == "ffn":
+            out["weight_mem_per_layer_dense"] = max(0.0, w_dense - attn_weight_bytes)
+            out["weight_mem_per_layer_moe"] = max(0.0, w_moe - attn_weight_bytes)
+            out["kv_cache_bytes_per_layer"] = 0.0
+            if out.get("kv_cache_bytes_by_layer") is not None:
+                out["kv_cache_bytes_by_layer"] = [0.0 for _ in out["kv_cache_bytes_by_layer"]]
+            drop_kinds = {MemKind.QKV_PROJ, MemKind.ATTENTION, MemKind.OUTPUT_PROJ, MemKind.LAYERNORM1}
+        else:
+            raise ValueError(f"Unknown AFD side {side!r}")
+        if head_side != side:
+            drop_kinds |= {MemKind.EMBEDDING, MemKind.SOFTMAX}
+            out["extra_static_bytes_per_device"] = {
+                dev: max(0.0, float(val) - float(head_static_bytes))
+                for dev, val in (memory_data.get("extra_static_bytes_per_device") or {}).items()
+            }
+        out["weight_mem_per_layer"] = out["weight_mem_per_layer_dense"]
+        for key in ("static_mem_per_layer", "static_mem_per_layer_dense", "static_mem_per_layer_moe"):
+            suffix = key.replace("static_mem_per_layer", "")
+            out[key] = out.get(f"weight_mem_per_layer{suffix}", out["weight_mem_per_layer_dense"])
+        for key in (
+            "persistent_bytes_by_kind",
+            "transient_bytes_by_kind",
+            "persistent_bytes_by_kind_dense",
+            "persistent_bytes_by_kind_moe",
+            "transient_bytes_by_kind_dense",
+            "transient_bytes_by_kind_moe",
+        ):
+            src = memory_data.get(key)
+            if src is None:
+                continue
+            out[key] = {kind: (0.0 if kind in drop_kinds else val) for kind, val in src.items()}
+        out["afd_side"] = side
+        return out
 
     def simulate_peak(
         self,

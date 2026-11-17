@@ -18,3 +18,5 @@ tmp/
 output*/
 memory-summary/
 *.et
+output/
+__pycache__/
