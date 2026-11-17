@@ -573,6 +573,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             "ffn_layer": ffn_side_layer,
             "full_layer": transformer_forward,
             "head": node_breakdown["linear_softmax_f"] + node_breakdown["embedding_f"],
+            "moe_comm": dispatch_fwd_time + combine_fwd_time,
         }
         if not hasattr(self, "_afd_breakdowns"):
             self._afd_breakdowns = {}

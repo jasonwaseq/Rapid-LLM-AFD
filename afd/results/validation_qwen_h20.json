@@ -1,0 +1,92 @@
+[
+  {
+    "model": "Qwen3-30B-A3B",
+    "pricing": "stock RAPID",
+    "prompt": 1,
+    "ref_tok_s": 137.18,
+    "rapid_tok_s": 7.438227118568565,
+    "err": -0.945777612490388,
+    "decode_ms_per_tok": 134.4405950508994,
+    "prefill_s": 0.13452876048862358
+  },
+  {
+    "model": "Qwen3-30B-A3B",
+    "pricing": "stock RAPID",
+    "prompt": 6144,
+    "ref_tok_s": 490.1,
+    "rapid_tok_s": 29.624267315960626,
+    "err": -0.939554647386328,
+    "decode_ms_per_tok": 134.6215533380291,
+    "prefill_s": 0.8251046422319369
+  },
+  {
+    "model": "Qwen3-30B-A3B",
+    "pricing": "stock RAPID",
+    "prompt": 14336,
+    "ref_tok_s": 849.62,
+    "rapid_tok_s": 58.68401157995517,
+    "err": -0.9309291076246379,
+    "decode_ms_per_tok": 134.85435535145191,
+    "prefill_s": 3.00846439587682
+  },
+  {
+    "model": "Qwen3-30B-A3B",
+    "pricing": "fused-MoE option",
+    "prompt": 1,
+    "ref_tok_s": 137.18,
+    "rapid_tok_s": 100.38222196821859,
+    "err": -0.2682444819345489,
+    "decode_ms_per_tok": 9.96188031201526,
+    "prefill_s": 0.010050045749739294
+  },
+  {
+    "model": "Qwen3-30B-A3B",
+    "pricing": "fused-MoE option",
+    "prompt": 6144,
+    "ref_tok_s": 490.1,
+    "rapid_tok_s": 381.23763383399904,
+    "err": -0.22212276304019787,
+    "decode_ms_per_tok": 10.142838599144852,
+    "prefill_s": 0.7153766422319366
+  },
+  {
+    "model": "Qwen3-30B-A3B",
+    "pricing": "fused-MoE option",
+    "prompt": 14336,
+    "ref_tok_s": 849.62,
+    "rapid_tok_s": 678.4813310243567,
+    "err": -0.20142966146705976,
+    "decode_ms_per_tok": 10.375640612567675,
+    "prefill_s": 2.898736395876816
+  },
+  {
+    "model": "Qwen3-8B",
+    "pricing": "stock RAPID",
+    "prompt": 1,
+    "ref_tok_s": 81.73,
+    "rapid_tok_s": 105.70046021179742,
+    "err": 0.29328839118802663,
+    "decode_ms_per_tok": 9.46058977225081,
+    "prefill_s": 0.009679779440772215
+  },
+  {
+    "model": "Qwen3-8B",
+    "pricing": "stock RAPID",
+    "prompt": 6144,
+    "ref_tok_s": 296.25,
+    "rapid_tok_s": 392.5299139037738,
+    "err": 0.3249954899705444,
+    "decode_ms_per_tok": 9.718812005236332,
+    "prefill_s": 0.9656200308452461
+  },
+  {
+    "model": "Qwen3-8B",
+    "pricing": "stock RAPID",
+    "prompt": 14336,
+    "ref_tok_s": 524.7,
+    "rapid_tok_s": 690.0888442532349,
+    "err": 0.3152064879993041,
+    "decode_ms_per_tok": 10.04442022671284,
+    "prefill_s": 3.170897913723479
+  }
+]

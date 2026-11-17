@@ -2312,10 +2312,21 @@ class TimeCalculationLLM(TimeCalculation):
         tp_comm_bytes = 0
         total_flops = 0.0
         mem_accesses_total: Dict[str, float] = {}
-        for bucket_batch, bucket_tokens_per_expert, bucket_label in self._moe_routed_compute_buckets(
-            tokens_per_expert_balanced,
-            experts_per_rank,
-        ):
+        buckets = self._moe_routed_compute_buckets(tokens_per_expert_balanced, experts_per_rank)
+        # Project 1 extension (opt-in, project_param.moe_kernel): fused-MoE kernel realism.
+        moe_kernel = dict((getattr(self, "project_param", None) or {}).get("moe_kernel") or {})
+        grouped_gemm = bool(moe_kernel.get("grouped_gemm", False))
+        if moe_kernel.get("expected_active_experts", False) and len(buckets) == 1:
+            # Only experts that receive at least one token are read. With T tokens each
+            # picking k of E experts uniformly, an expert is idle with prob (1 - k/E)^T.
+            num_experts = max(1, int(self.moe_num_experts))
+            top_k = max(1, int(self.moe_top_k))
+            share = max(1, self._moe_local_share_divisor())
+            p_idle = (1.0 - float(top_k) / float(num_experts)) ** float(tokens_owner)
+            active = max(1, min(experts_per_rank, int(math.ceil(experts_per_rank * (1.0 - p_idle) - 1e-9))))
+            routed_slots = int(math.ceil(float(tokens_owner * top_k) / float(share)))
+            buckets = [(active, int(math.ceil(routed_slots / float(active))), "uniform")]
+        for bucket_batch, bucket_tokens_per_expert, bucket_label in buckets:
             m_per_expert = bucket_tokens_per_expert * max(1, int(self.cp))
             gemm_override = (bucket_batch, m_per_expert, k, n)
             bucket_name = name if bucket_label == "uniform" else f"{name}_{bucket_label}"
@@ -2331,6 +2342,9 @@ class TimeCalculationLLM(TimeCalculation):
                 gemm_type=gemm_type,
                 use_tp=use_tp_sharded,
             )
+            if grouped_gemm and bucket_batch > 1:
+                # One grouped-GEMM launch for all experts instead of one per expert.
+                bucket_gemm_time -= (bucket_batch - 1) * float(self.O)
             gemm_time += bucket_gemm_time
             tp_comm_time += bucket_tp_comm_time
             tp_comm_bytes += bucket_tp_comm_bytes

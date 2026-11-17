@@ -187,3 +187,34 @@ def test_attention_gpu_holds_more_sequences_than_unified():
     # analytic: (80 GiB - static) / KV per sequence
     kv_seq_gib = 48 * 2304 * 2 * 4 * 128 * 2 / 2**30
     assert a["per_seq_gib"] == pytest.approx(kv_seq_gib, rel=0.02)
+
+
+# --------------------------------------------------------------------------
+# Fused-MoE kernel option (project_param.moe_kernel), opt-in
+# --------------------------------------------------------------------------
+
+def _moe_ffn1(tc, batch):
+    shapes = llm_util.process_decode_gemm_shapes(
+        tc, batch_size=batch, current_seq_len=2049, d_model=tc.hidden_dim, num_heads=tc.num_heads,
+        kv_heads=tc.kv_heads, intermediate_size=tc.moe_intermediate_size, vocab_size=tc.vocab_size,
+        model_type=tc.model_type)
+    return tc.get_moe_ffn_f(shapes["ffn1"], "t", batch_size=batch, seq_len=1)
+
+
+def test_moe_kernel_option_reads_only_active_experts_with_one_launch():
+    stock = _tc(QWEN, batch=1)
+    fused = _tc(QWEN, batch=1)
+    fused.project_param = {"moe_kernel": {"grouped_gemm": True, "expected_active_experts": True}}
+    t_stock, _, _, f_stock, _ = _moe_ffn1(stock, 1)
+    t_fused, _, _, f_fused, _ = _moe_ffn1(fused, 1)
+    # B=1, top-8: stock pads to all 128 experts; fused reads exactly 8 -> 16x fewer FLOPs
+    assert f_stock / f_fused == pytest.approx(128 / 8)
+    # one launch instead of 8: fused time = 8 * (gemm - O) + O
+    only_active = _tc(QWEN, batch=1)
+    only_active.project_param = {"moe_kernel": {"expected_active_experts": True}}
+    t_active = _moe_ffn1(only_active, 1)[0]
+    assert t_active - t_fused == pytest.approx(7 * fused.O)
+    # large batch: every expert is active, so only the launch saving remains
+    t_s, _, _, f_s, _ = _moe_ffn1(stock, 1024)
+    t_f, _, _, f_f, _ = _moe_ffn1(fused, 1024)
+    assert f_s == pytest.approx(f_f) and t_s - t_f == pytest.approx(127 * stock.O)
